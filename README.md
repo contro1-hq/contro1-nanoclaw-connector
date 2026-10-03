@@ -245,6 +245,11 @@ Report back: the output of contro1 doctor nanoclaw, and any step that failed.
 > which groups. On a host with several it lists them and stops, rather than
 > connecting all of them.
 
+> OneCLI 2.2.5 and later wrap their JSON output as `{"hint": ..., "data": ...}`.
+> Contro1 CLI v0.2.20 and earlier cannot read it, and step 6 (or a renewal)
+> stops with `OneCLI returned an unreadable agent list`. Install v0.2.21 or
+> later with the same install command, then run `contro1 apps renew --force`.
+
 ### The same steps, longer
 
 Follow [skills/add-contro1/SKILL.md](skills/add-contro1/SKILL.md). In short:
