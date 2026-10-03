@@ -250,6 +250,15 @@ Report back: the output of contro1 doctor nanoclaw, and any step that failed.
 > stops with `OneCLI returned an unreadable agent list`. Install v0.2.21 or
 > later with the same install command, then run `contro1 apps renew --force`.
 
+> OneCLI 2.2.5 has no `agents grants attach-secret`; each agent has a
+> `secretMode` instead, and an agent in `all` mode receives every secret in
+> the vault. Contro1 CLI v0.2.22 and later keep a `selective` agent's other
+> secrets, and refuse to store the lease while any other agent is in `all`
+> mode, because that agent would receive this agent's Contro1 identity. Move
+> those agents to `selective` first: `onecli agents set-secrets --id <id>
+> --secret-ids <what it needs>`, then `onecli agents set-secret-mode --id <id>
+> --mode selective`.
+
 ### The same steps, longer
 
 Follow [skills/add-contro1/SKILL.md](skills/add-contro1/SKILL.md). In short:
