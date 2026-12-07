@@ -43,11 +43,15 @@ group fails closed and never falls back to a host identity.
 
 ### 2. Copy the channel into NanoClaw
 
-Pin the connector to a release tag. Use v0.2.4 or later: earlier releases read a
-static credential and do not understand the mapping file.
+Pin the connector to a release tag. Use v0.2.7 or later: earlier releases do not
+renew the Contro1 credential OneCLI holds, so an agent that uses applications
+loses Contro1 after 30 days unless something else renews it. Releases before
+v0.2.4 also read a static credential and do not understand the mapping file.
+To update an installed channel, run these same two commands with the new tag,
+then build and restart NanoClaw.
 
 ```bash
-REF=v0.2.4
+REF=v0.2.7
 BASE=https://raw.githubusercontent.com/contro1-hq/contro1-nanoclaw-connector/$REF/nanoclaw/src/channels
 curl -fsSL "$BASE/contro1.ts" -o src/channels/contro1.ts
 curl -fsSL "$BASE/contro1-governance.ts" -o src/channels/contro1-governance.ts

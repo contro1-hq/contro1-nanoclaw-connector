@@ -709,6 +709,12 @@ export interface Contro1Port {
   report(record: Record<string, unknown>, scope: GroupScope): Promise<void>;
   /** Host-only: exchange an owner-approved Contro1 MCP card for one agent-scoped OneCLI vault grant. */
   provisionMcp?(requestId: string, scope: GroupScope): Promise<void>;
+  /**
+   * Host-only: renew every Contro1 MCP credential this computer handed to
+   * OneCLI that is close to expiring, and give OneCLI the new one. A no-op
+   * when none is due or none was ever handed over.
+   */
+  renewMcpCredentials?(): Promise<void>;
 }
 
 export interface NanoClawPort {
@@ -983,15 +989,59 @@ export const CONTRO1_DEFAULTS: ChannelDefaults = {
   mentions: 'never',
 };
 
+/**
+ * KEEPING THE AGENT'S CONTRO1 MCP CREDENTIAL ALIVE, FROM HERE.
+ *
+ * A NanoClaw container reaches Contro1's MCP server through OneCLI, which
+ * injects a bearer credential that expires in at most 30 days. It used to be
+ * renewed only by a crontab line `apps enable` installed. On a host where cron
+ * does not run (WSL starts no cron daemon, and stops when idle) or runs with a
+ * PATH that has no `onecli`, nothing renewed it, and an agent in daily use lost
+ * Contro1 after a month with no warning.
+ *
+ * The Contro1 service cannot do it: it runs as its own system account and has
+ * no access to the person's OneCLI. This channel can. It runs as the person,
+ * with the OneCLI settings `apps claim-nanoclaw` already uses, and it runs
+ * exactly when the agent does. So it asks the CLI to renew on start and every
+ * six hours; the CLI renews only a credential within a week of expiring.
+ */
+export const RENEW_CHECK_EVERY_MS = 6 * 60 * 60 * 1000;
+
 export function createContro1Adapter(deps: {
   settings: Contro1NanoClawSettings;
   contro1: Contro1Port;
   nanoclaw: NanoClawPort;
   log: Logger;
-}): ChannelAdapter & { governor: ApprovalGovernor } {
+  now?: () => number;
+}): ChannelAdapter & { governor: ApprovalGovernor; renewalCheck(): Promise<void> } {
   const governor = new ApprovalGovernor(deps);
   let setup: ChannelSetup | null = null;
   let timer: ReturnType<typeof setInterval> | null = null;
+
+  const now = (): number => (deps.now ? deps.now() : Date.now());
+  let lastRenewCheck: number | null = null;
+  let renewal: Promise<void> | null = null;
+  const renewalCheck = (): Promise<void> => {
+    const renew = deps.contro1.renewMcpCredentials?.bind(deps.contro1);
+    if (!renew) return Promise.resolve();
+    if (renewal) return renewal;
+    if (lastRenewCheck !== null && now() - lastRenewCheck < RENEW_CHECK_EVERY_MS) return Promise.resolve();
+    lastRenewCheck = now();
+    renewal = renew()
+      .catch((err: unknown) => {
+        const message = err instanceof Error ? err.message : String(err);
+        deps.log.error('Contro1 could not renew the MCP credential this agent uses; it stops working when it expires', {
+          err: message,
+          fix: /unknown command/u.test(message)
+            ? 'update the Contro1 CLI on this computer, then restart NanoClaw'
+            : 'run contro1 apps renew-nanoclaw on this computer to see why',
+        });
+      })
+      .finally(() => {
+        renewal = null;
+      });
+    return renewal;
+  };
 
   // Start-up checks wait for NanoClaw's admin socket, which NanoClaw opens only
   // after channels are set up. Blocking setup on it would only delay the host,
@@ -1020,6 +1070,9 @@ export function createContro1Adapter(deps: {
 
   const runTick = async (): Promise<void> => {
     if (!setup) return;
+    // Needs neither NanoClaw's admin socket nor this tick: never awaited here,
+    // so a slow renewal cannot hold approvals back.
+    void renewalCheck();
     ticks += 1;
     let recoverNow = ticks % RECOVER_EVERY_TICKS === 0;
     if (!ready) {
@@ -1064,6 +1117,7 @@ export function createContro1Adapter(deps: {
     supportsThreads: false,
     defaults: CONTRO1_DEFAULTS,
     governor,
+    renewalCheck,
 
     async setup(config: ChannelSetup): Promise<void> {
       setup = config;
@@ -1160,20 +1214,37 @@ export function contro1BrokerPort(settings: Contro1NanoClawSettings, readMapping
     cancelRequest: async (id, scope) => cliPortWithEnv(settings, envFor(scope)).cancelRequest(id, scope),
     report: async (record, scope) => cliPortWithEnv(settings, envFor(scope)).report(record, scope),
     provisionMcp: async (requestId, scope) => {
-      const env = envFor(scope);
-      // Only the trusted host-side provisioning child needs OneCLI's control
-      // credential. Ordinary approval CLI children never inherit it.
-      if (settings.onecliApiKey) env.ONECLI_API_KEY = settings.onecliApiKey;
-      if (settings.onecliUrl) env.ONECLI_API_HOST = settings.onecliUrl;
-      if (settings.onecliProject) env.ONECLI_PROJECT = settings.onecliProject;
-      await cliPortWithEnv(settings, env).provisionMcp!(requestId, scope);
+      await cliPortWithEnv(settings, withOnecli(settings, envFor(scope))).provisionMcp!(requestId, scope);
+    },
+    // Host-wide: the CLI reads which credentials it handed to OneCLI from its
+    // own record, each with the endpoint of the agent it belongs to.
+    renewMcpCredentials: async () => {
+      const env: Record<string, string> = {};
+      for (const key of PASSTHROUGH_ENV) {
+        if (settings.cliEnv[key]) env[key] = settings.cliEnv[key]!;
+      }
+      await cliPortWithEnv(settings, withOnecli(settings, env)).renewMcpCredentials!();
     },
   };
 }
 
+/**
+ * Only the trusted host-side children that write to OneCLI's vault get its
+ * control credential. Ordinary approval CLI children never inherit it.
+ */
+function withOnecli(settings: Contro1NanoClawSettings, env: Record<string, string>): Record<string, string> {
+  if (settings.onecliApiKey) env.ONECLI_API_KEY = settings.onecliApiKey;
+  if (settings.onecliUrl) env.ONECLI_API_HOST = settings.onecliUrl;
+  if (settings.onecliProject) env.ONECLI_PROJECT = settings.onecliProject;
+  return env;
+}
+
+/** Renewing talks to Contro1 and to OneCLI several times per agent group. */
+const RENEW_TIMEOUT_MS = 120_000;
+
 function cliPortWithEnv(settings: Contro1NanoClawSettings, env: Record<string, string>): Contro1Port {
-  const run = (args: string[], stdin?: unknown) =>
-    runJson(settings.contro1Cli, [...args, ...(settings.apiUrl ? ['--api-url', settings.apiUrl] : []), '--format', 'json', '--quiet'], env, stdin);
+  const run = (args: string[], stdin?: unknown, timeoutMs?: number) =>
+    runJson(settings.contro1Cli, [...args, ...(settings.apiUrl ? ['--api-url', settings.apiUrl] : []), '--format', 'json', '--quiet'], env, stdin, timeoutMs);
   return {
     async createRequest(body) {
       const { code, json, stderr } = await run(['requests', 'create', '--runtime', '--file', '-'], body);
@@ -1200,6 +1271,10 @@ function cliPortWithEnv(settings: Contro1NanoClawSettings, env: Record<string, s
       if (!scope.agent_group_id) throw new Error('Contro1 MCP provisioning needs an agent group');
       const { code, stderr } = await run(['apps', 'claim-nanoclaw', requestId, scope.agent_group_id]);
       if (code !== 0) throw new Error(`Contro1 MCP host provisioning failed (exit ${code}): ${redact(stderr)}`);
+    },
+    async renewMcpCredentials() {
+      const { code, stderr } = await run(['apps', 'renew-nanoclaw'], undefined, RENEW_TIMEOUT_MS);
+      if (code !== 0) throw new Error(`contro1 apps renew-nanoclaw failed (exit ${code}): ${redact(stderr)}`);
     },
     // Not reachable through the CLI, which has no command for it, so it goes
     // over the agent's own endpoint the same way everything else here does.
@@ -1337,6 +1412,7 @@ export function runJson(
   args: string[],
   env: Record<string, string>,
   stdin?: unknown,
+  timeoutMs: number = CLI_TIMEOUT_MS,
 ): Promise<{ code: number | null; json: unknown; stderr: string }> {
   return new Promise((resolve, reject) => {
     const child = spawn(bin, args, { env, shell: false, windowsHide: true });
@@ -1350,7 +1426,7 @@ export function runJson(
       child.kill();
       reject(err);
     };
-    const timer = setTimeout(() => fail(new Error(`${bin} timed out after ${CLI_TIMEOUT_MS}ms`)), CLI_TIMEOUT_MS);
+    const timer = setTimeout(() => fail(new Error(`${bin} timed out after ${timeoutMs}ms`)), timeoutMs);
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
     child.stdout.on('data', (chunk: string) => {

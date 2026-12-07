@@ -734,3 +734,70 @@ test('reach is only ever declared in the direction that tightens', () => {
   // A kind change is exactly what must cause traffic.
   assert.notEqual(reachDigest(a), reachDigest([a[0]!, { ...a[1]!, kind: 'private' as const }]));
 });
+
+// Seen live 2026-12-05: the crontab line that renewed the MCP credential never
+// ran on the host, and an agent in daily use lost Contro1 after 30 days.
+test('the channel renews the MCP credential on start and every six hours, never more often', async () => {
+  let now = 1_000_000;
+  let calls = 0;
+  let release: () => void = () => {};
+  const contro1 = new FakeContro1();
+  (contro1 as Contro1Port).renewMcpCredentials = () => {
+    calls += 1;
+    return new Promise<void>((resolve) => { release = resolve; });
+  };
+  const adapter = createContro1Adapter({ settings: settings(), contro1, nanoclaw: new FakeNanoClaw(), log: silent, now: () => now });
+
+  const first = adapter.renewalCheck();
+  const overlapping = adapter.renewalCheck();
+  assert.equal(calls, 1, 'a renewal still running is not started twice');
+  release();
+  await first;
+  await overlapping;
+
+  now += 60 * 60 * 1000;
+  await adapter.renewalCheck();
+  assert.equal(calls, 1, 'an hour later nothing runs');
+
+  now += 5 * 60 * 60 * 1000;
+  const third = adapter.renewalCheck();
+  assert.equal(calls, 2, 'six hours after the last check it runs again');
+  release();
+  await third;
+});
+
+test('a failed renewal is logged with what to do, and approvals keep flowing', async () => {
+  const errors: Array<{ msg: string; data?: Record<string, unknown> }> = [];
+  const nanoclaw = new FakeNanoClaw();
+  const contro1 = new FakeContro1();
+  let failure = 'the lease already expired or was revoked';
+  (contro1 as Contro1Port).renewMcpCredentials = async () => { throw new Error(failure); };
+  let now = 1_000_000;
+  const adapter = createContro1Adapter({
+    settings: settings(),
+    contro1,
+    nanoclaw,
+    log: { info() {}, warn() {}, error: (msg, data) => void errors.push({ msg, data }) },
+    now: () => now,
+  });
+  await adapter.renewalCheck();
+  assert.equal(errors.length, 1);
+  assert.match(errors[0]!.msg, /could not renew the MCP credential/);
+  assert.match(String(errors[0]!.data?.err), /already expired/);
+  assert.match(String(errors[0]!.data?.fix), /contro1 apps renew-nanoclaw/);
+
+  failure = 'contro1 apps renew-nanoclaw failed (exit 1): Error: unknown command "renew-nanoclaw" for "contro1 apps"';
+  now += 6 * 60 * 60 * 1000;
+  await adapter.renewalCheck();
+  assert.match(String(errors[1]!.data?.fix), /update the Contro1 CLI/, 'a CLI too old for renewal says to update it');
+
+  nanoclaw.add({ approval_id: 'appr-renew', action: 'install_packages' });
+  await adapter.deliver(HANDLE, null, card('appr-renew'));
+  const result = await adapter.governor.tick(nanoclaw.onAction);
+  assert.equal(result.requested, 1, 'a renewal failure never blocks approvals');
+});
+
+test('a port without renewal (an older wiring) is left alone', async () => {
+  const adapter = createContro1Adapter({ settings: settings(), contro1: new FakeContro1(), nanoclaw: new FakeNanoClaw(), log: silent });
+  await adapter.renewalCheck();
+});

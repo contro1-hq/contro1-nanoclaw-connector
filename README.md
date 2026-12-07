@@ -245,10 +245,17 @@ Report back: the output of contro1 doctor nanoclaw, and any step that failed.
 > which groups. On a host with several it lists them and stops, rather than
 > connecting all of them.
 
+> The Contro1 credential that step 6 gives OneCLI lasts at most 30 days. The
+> Contro1 channel renews it while NanoClaw runs: it checks on start and every
+> six hours, and renews a week before expiry. A failed renewal is logged as an
+> error with the command to run. If NanoClaw was stopped for more than three
+> weeks, run `contro1 apps renew-nanoclaw` before starting it. A credential that
+> already expired cannot be renewed; run step 6 again for the owner to approve.
+
 > OneCLI 2.2.5 and later wrap their JSON output as `{"hint": ..., "data": ...}`.
 > Contro1 CLI v0.2.20 and earlier cannot read it, and step 6 (or a renewal)
 > stops with `OneCLI returned an unreadable agent list`. Install v0.2.21 or
-> later with the same install command, then run `contro1 apps renew --force`.
+> later with the same install command, then run `contro1 apps renew-nanoclaw --force`.
 
 > OneCLI 2.2.5 has no `agents grants attach-secret`; each agent has a
 > `secretMode` instead, and an agent in `all` mode receives every secret in
